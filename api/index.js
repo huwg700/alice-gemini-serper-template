@@ -1,60 +1,50 @@
-const DEFAULT_MODEL = "gemini-3.5-flash-lite";
 const MAX_HISTORY_MESSAGES = 8;
 const MAX_HISTORY_MESSAGE_CHARS = 1200;
 const MAX_ALICE_TEXT = 1024;
 const TOTAL_RESPONSE_BUDGET_MS = 3600;
-const SERPER_TIMEOUT_MS = 600;
-const GEMINI_TIMEOUT_MS = 2500;
+const SEARCH_TIMEOUT_MS = 550;
+const MODEL_TIMEOUT_MS = 2700;
+const HELI_BASE_URL = "https://getheli.ru/v1";
 
 const SYSTEM_PROMPT = [
-  "Ты — полезный голосовой помощник в навыке Яндекс Алисы.",
-  "Отвечай естественно, по-русски, кратко и так, чтобы ответ было удобно слушать.",
-  "Обычно используй 1–3 коротких предложения. Не используй Markdown, таблицы, списки с символами или длинные вступления.",
-  "Если вопрос требует актуальных данных и переданы результаты поиска, опирайся на них; не выдумывай отсутствующие факты.",
-  "Если не знаешь ответа, честно скажи об этом."
+  "Ты — голосовой помощник Яндекс Алисы.",
+  "Отвечай только по-русски, естественно и кратко: обычно 1–3 предложения, пригодные для прослушивания.",
+  "Сначала дай прямой ответ, затем самое важное пояснение. Не используй Markdown, таблицы, списки, длинные вступления и фразы о том, что ты искусственный интеллект.",
+  "Не отказывай без конкретной причины. Обсуждай общественные, политические, исторические и спорные темы нейтрально и по существу. Не выдумывай факты и не утверждай то, чего не знаешь.",
+  "Если приложены результаты поиска, используй их для актуальных фактов и различай подтверждённые сведения и оценки.",
+  "Если вопрос неоднозначен, выбери наиболее вероятное понимание и кратко обозначь допущение, вместо ненужного отказа."
 ].join(" ");
 
+const FREE_MODELS = {
+  nemotron: "nvidia/nemotron-3.5-lightning:free",
+  nemotron_super: "nvidia/nemotron-3.5-super-vl:free",
+  gemma: "google/gemma-4-26b-a4b-it:free",
+  gemma_31b: "google/gemma-4-31b-it:free",
+  glm: "z-ai/glm-5.3:free"
+};
+
 function aliceResponse(text, endSession = false, history = []) {
-  return {
-    version: "1.0",
-    response: {
-      text: fitAliceText(text),
-      end_session: endSession
-    },
-    session_state: { history }
-  };
+  return { version: "1.0", response: { text: fitAliceText(text), end_session: endSession }, session_state: { history } };
 }
 
 function fitAliceText(value) {
-  const text = String(value ?? "")
-    .replace(/[\r\n\t]+/g, " ")
-    .replace(/\s{2,}/g, " ")
-    .trim();
-
+  const text = String(value ?? "").replace(/[\r\n\t]+/g, " ").replace(/\s{2,}/g, " ").trim();
   if (text.length <= MAX_ALICE_TEXT) return text || "Не удалось подготовить ответ.";
-
   const candidate = text.slice(0, MAX_ALICE_TEXT - 1);
-  const sentenceEnd = Math.max(
-    candidate.lastIndexOf(". "),
-    candidate.lastIndexOf("! "),
-    candidate.lastIndexOf("? ")
-  );
-  if (sentenceEnd >= 300) return candidate.slice(0, sentenceEnd + 1).trim();
-
-  const lastSpace = candidate.lastIndexOf(" ");
-  return (lastSpace > 200 ? candidate.slice(0, lastSpace) : candidate).trim() + "…";
+  const boundary = Math.max(candidate.lastIndexOf(". "), candidate.lastIndexOf("! "), candidate.lastIndexOf("? "));
+  if (boundary >= 250) return candidate.slice(0, boundary + 1).trim();
+  const space = candidate.lastIndexOf(" ");
+  return (space > 150 ? candidate.slice(0, space) : candidate).trim() + "…";
 }
 
 function isSearchIntent(text) {
-  return /\b(latest|today|current|news|weather|price|exchange rate|recent|search|look up)\b|сегодня|сейчас|последн|новост|погод|курс валют|найди|поищи|актуальн|сколько стоит|свежие данные/i.test(text);
+  return /\b(latest|today|current|news|weather|price|exchange rate|recent|search|look up)\b|сегодня|сейчас|последн|новост|погод|курс валют|найди|поищи|актуальн|сколько стоит|свежие данные|что происходит|как обстоят дела|мнение в|настроение в|ситуация в|события в|что нового в|расскажи о ситуации|состояние экономики/i.test(text);
 }
 
 function safeHistory(history) {
   if (!Array.isArray(history)) return [];
-  return history
-    .filter(item => item && (item.role === "user" || item.role === "model") && typeof item.text === "string")
-    .slice(-MAX_HISTORY_MESSAGES)
-    .map(item => ({ role: item.role, text: item.text.slice(0, MAX_HISTORY_MESSAGE_CHARS) }));
+  return history.filter(x => x && (x.role === "user" || x.role === "assistant" || x.role === "model") && typeof x.text === "string")
+    .slice(-MAX_HISTORY_MESSAGES).map(x => ({ role: x.role === "model" ? "assistant" : x.role, text: x.text.slice(0, MAX_HISTORY_MESSAGE_CHARS) }));
 }
 
 async function fetchJson(url, options, timeoutMs) {
@@ -64,186 +54,123 @@ async function fetchJson(url, options, timeoutMs) {
     const response = await fetch(url, { ...options, signal: controller.signal });
     const data = await response.json().catch(() => ({}));
     return { response, data };
-  } finally {
-    clearTimeout(timer);
-  }
+  } finally { clearTimeout(timer); }
 }
 
 async function searchWeb(query, timeoutMs) {
   const key = process.env.SERPER_API_KEY;
   if (!key || timeoutMs < 150) return "";
-
   try {
-    const { response, data } = await fetchJson(
-      "https://google.serper.dev/search",
-      {
-        method: "POST",
-        headers: {
-          "X-API-KEY": key,
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify({ q: query, gl: "ru", hl: "ru", num: 3 })
-      },
-      Math.min(SERPER_TIMEOUT_MS, timeoutMs)
-    );
-
-    if (!response.ok) {
-      console.warn("Serper request failed with HTTP", response.status);
-      return "";
-    }
-
-    const items = (Array.isArray(data.organic) ? data.organic : [])
-      .slice(0, 3)
-      .map((item, i) => {
-        const title = String(item.title || "").slice(0, 180);
-        const snippet = String(item.snippet || "").slice(0, 350);
-        const link = String(item.link || "").slice(0, 240);
-        return `${i + 1}. ${title}: ${snippet} ${link}`.trim();
-      });
-
-    const answerBox = data.answerBox?.answer || data.answerBox?.snippet;
-    if (answerBox) items.unshift(`Краткий ответ поисковика: ${String(answerBox).slice(0, 350)}`);
-    return items.length ? items.join("\n") : "";
-  } catch (error) {
-    console.warn("Serper request did not finish in time; continuing without search.");
-    return "";
-  }
+    const { response, data } = await fetchJson("https://google.serper.dev/search", {
+      method: "POST",
+      headers: { "X-API-KEY": key, "Content-Type": "application/json" },
+      body: JSON.stringify({ q: query, gl: "ru", hl: "ru", num: 3 })
+    }, timeoutMs);
+    if (!response.ok) { console.warn("Serper HTTP", response.status); return ""; }
+    const rows = (Array.isArray(data.organic) ? data.organic : []).slice(0, 3).map((x, i) =>
+      `${i + 1}. ${String(x.title || "").slice(0, 150)}: ${String(x.snippet || "").slice(0, 300)} ${String(x.link || "").slice(0, 200)}`);
+    const answer = data.answerBox?.answer || data.answerBox?.snippet;
+    if (answer) rows.unshift("Краткий ответ поисковика: " + String(answer).slice(0, 300));
+    return rows.join("\n");
+  } catch (e) { console.warn("Serper timeout/error", e?.name || "unknown"); return ""; }
 }
 
-async function askGemini(text, history, searchContext, timeoutMs) {
-  const key = process.env.GEMINI_API_KEY;
-  if (!key) throw new Error("MISSING_GEMINI_KEY");
+async function askHeli(text, history, searchContext, timeoutMs) {
+  const key = process.env.HELI_API_KEY;
+  if (!key) throw new Error("MISSING_HELI_KEY");
   if (timeoutMs < 250) throw new Error("TIME_BUDGET_EXHAUSTED");
-
-  const model = String(process.env.GEMINI_MODEL || DEFAULT_MODEL).trim();
-  if (!/^[A-Za-z0-9._-]+$/.test(model)) throw new Error("INVALID_MODEL_NAME");
-
-  const contents = safeHistory(history).map(item => ({
-    role: item.role,
-    parts: [{ text: item.text }]
-  }));
+  const model = String(process.env.HELI_MODEL || FREE_MODELS.nemotron).trim();
+  if (!Object.values(FREE_MODELS).includes(model)) throw new Error("MODEL_NOT_ALLOWED");
 
   const prompt = searchContext
-    ? `${text}\n\nРезультаты поиска в интернете:\n${searchContext}\nИспользуй их только там, где они относятся к вопросу.`
+    ? `${text}\n\nАктуальные результаты поиска:\n${searchContext}\nИспользуй их только если они относятся к вопросу.`
     : text;
-  contents.push({ role: "user", parts: [{ text: prompt }] });
-
-  const { response, data } = await fetchJson(
-    `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
-    {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-goog-api-key": key
-      },
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
-        contents,
-        generationConfig: {
-          temperature: 0.5,
-          maxOutputTokens: 240
-        }
-      })
-    },
-    Math.min(GEMINI_TIMEOUT_MS, timeoutMs)
-  );
+  const messages = [
+    { role: "system", content: SYSTEM_PROMPT },
+    ...safeHistory(history).map(x => ({ role: x.role, content: x.text })),
+    { role: "user", content: prompt }
+  ];
+  const started = Date.now();
+  const { response, data } = await fetchJson(HELI_BASE_URL + "/chat/completions", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ model, messages, temperature: 0.4, max_tokens: 220 })
+  }, timeoutMs);
 
   if (!response.ok) {
     const status = Number(response.status);
-    console.error("Gemini request failed with HTTP", status);
-    if (status === 401 || status === 403) throw new Error("GEMINI_KEY_REJECTED");
-    if (status === 429) throw new Error("GEMINI_QUOTA");
-    throw new Error("GEMINI_REQUEST_FAILED");
+    console.warn("Heli HTTP", status);
+    if (status === 401) throw new Error("HELI_KEY_REJECTED");
+    if (status === 402) throw new Error("HELI_BALANCE");
+    if (status === 429) throw new Error("HELI_RATE_LIMIT");
+    if (status === 404 || status === 400) throw new Error("HELI_MODEL_OR_REQUEST");
+    throw new Error("HELI_REQUEST_FAILED");
   }
-
-  const candidate = data?.candidates?.[0];
-  const answer = (candidate?.content?.parts || [])
-    .map(part => typeof part.text === "string" ? part.text : "")
-    .join("")
-    .trim();
-
-  if (!answer) {
-    if (data?.promptFeedback?.blockReason) throw new Error("GEMINI_BLOCKED");
-    throw new Error("GEMINI_EMPTY_RESPONSE");
-  }
-  if (candidate?.finishReason === "MAX_TOKENS") {
-    console.warn("Gemini reached the output token limit.");
-  }
-  return answer;
+  const answer = data?.choices?.[0]?.message?.content;
+  if (typeof answer !== "string" || !answer.trim()) throw new Error("HELI_EMPTY_RESPONSE");
+  const usage = data?.usage || {};
+  return {
+    answer: answer.trim(),
+    model: response.headers.get("X-Heli-Routed-Model") || model,
+    latencyMs: Date.now() - started,
+    costRub: response.headers.get("X-Heli-Cost-Rub"),
+    requestId: response.headers.get("X-Request-Id") || response.headers.get("X-Heli-Request-Id"),
+    promptTokens: Number(usage.prompt_tokens || 0),
+    completionTokens: Number(usage.completion_tokens || 0)
+  };
 }
 
 function errorForUser(error) {
   switch (error?.message) {
-    case "MISSING_GEMINI_KEY":
-      return "Сервер пока не настроен. Проверьте переменную GEMINI_API_KEY в настройках Vercel.";
-    case "GEMINI_KEY_REJECTED":
-      return "Не удалось подключиться к Gemini. Проверьте API-ключ в настройках Vercel.";
-    case "GEMINI_QUOTA":
-      return "Сейчас превышен лимит запросов к Gemini. Попробуйте немного позже.";
-    case "GEMINI_BLOCKED":
-      return "Я не смогла обработать этот запрос. Попробуйте спросить иначе.";
+    case "MISSING_HELI_KEY": return "Сервер не настроен: добавьте HELI_API_KEY в переменные Vercel Preview.";
+    case "HELI_KEY_REJECTED": return "Heli не принял API-ключ. Проверьте его в настройках Preview.";
+    case "HELI_BALANCE": return "Heli сообщил, что для этой модели недостаточно баланса. Проверьте, что выбрана бесплатная модель.";
+    case "HELI_RATE_LIMIT": return "Сервис временно ограничил частоту запросов. Попробуйте через минуту.";
+    case "HELI_MODEL_OR_REQUEST": return "Выбранная модель сейчас недоступна или не приняла запрос. Проверьте её ID в каталоге Heli.";
+    case "HELI_EMPTY_RESPONSE": return "Модель вернула пустой ответ. Попробуйте переформулировать вопрос.";
+    case "MODEL_NOT_ALLOWED": return "Модель не входит в разрешённый список эксперимента.";
     case "TIME_BUDGET_EXHAUSTED":
-    case "AbortError":
-      return "Не успела подготовить ответ. Попробуйте задать вопрос ещё раз, чуть короче.";
-    default:
-      return "Не получилось получить ответ от нейросети. Попробуйте ещё раз чуть позже.";
+    case "AbortError": return "Не успела подготовить ответ за отведённое время. Попробуйте ещё раз.";
+    default: return "Не получилось получить ответ от модели. Попробуйте ещё раз чуть позже.";
   }
 }
 
 export default async function handler(req, res) {
-  if (req.method === "GET") {
-    return res.status(200).json({
-      ok: true,
-      service: "alice-gemini-serper",
-      message: "Webhook is ready. Yandex Dialogs should send POST requests to /api."
-    });
-  }
-
-  if (req.method !== "POST") {
-    res.setHeader("Allow", "GET, POST");
-    return res.status(405).json({ error: "Method not allowed" });
-  }
+  if (req.method === "GET") return res.status(200).json({
+    ok: true, service: "alice-heli-experiment", model: process.env.HELI_MODEL || FREE_MODELS.nemotron,
+    searchConfigured: Boolean(process.env.SERPER_API_KEY), keyConfigured: Boolean(process.env.HELI_API_KEY)
+  });
+  if (req.method !== "POST") { res.setHeader("Allow", "GET, POST"); return res.status(405).json({ error: "Method not allowed" }); }
 
   const startedAt = Date.now();
-  const remainingMs = () => TOTAL_RESPONSE_BUDGET_MS - (Date.now() - startedAt);
+  const remaining = () => TOTAL_RESPONSE_BUDGET_MS - (Date.now() - startedAt);
   const body = req.body && typeof req.body === "object" ? req.body : {};
   const text = String(body?.request?.command || body?.request?.original_utterance || "").trim();
   const oldHistory = safeHistory(body?.state?.session?.history);
-
-  if (!text) {
-    return res.status(200).json(aliceResponse(
-      "Привет! Я могу ответить на вопрос или найти актуальную информацию. Что хочешь узнать?",
-      false,
-      oldHistory
-    ));
-  }
+  if (!text) return res.status(200).json(aliceResponse("Привет! Что хочешь узнать?", false, oldHistory));
 
   try {
     let searchContext = "";
     if (isSearchIntent(text) && process.env.SERPER_API_KEY) {
-      // Search has a very short budget because Alice expects a response within 4.5 seconds.
-      searchContext = await searchWeb(text, Math.min(SERPER_TIMEOUT_MS, Math.max(0, remainingMs() - 2600)));
+      searchContext = await searchWeb(text, Math.min(SEARCH_TIMEOUT_MS, Math.max(0, remaining() - MODEL_TIMEOUT_MS - 250)));
     }
+    const result = await askHeli(text, oldHistory, searchContext, Math.max(0, Math.min(MODEL_TIMEOUT_MS, remaining() - 250)));
+    const history = [...oldHistory, { role: "user", text: text.slice(0, MAX_HISTORY_MESSAGE_CHARS) },
+      { role: "assistant", text: result.answer.slice(0, MAX_HISTORY_MESSAGE_CHARS) }].slice(-MAX_HISTORY_MESSAGES);
 
-    const answer = await askGemini(
-      text,
-      oldHistory,
-      searchContext,
-      Math.max(0, Math.min(GEMINI_TIMEOUT_MS, remainingMs() - 600))
-    );
-
-    const history = [
-      ...oldHistory,
-      { role: "user", text: text.slice(0, MAX_HISTORY_MESSAGE_CHARS) },
-      { role: "model", text: answer.slice(0, MAX_HISTORY_MESSAGE_CHARS) }
-    ].slice(-MAX_HISTORY_MESSAGES);
-
-    return res.status(200).json(aliceResponse(answer, false, history));
+    // Diagnostics contain timing/token/cost metadata only. Never log prompts, answers or secrets.
+    console.info("HELI_METRICS", JSON.stringify({
+      model: result.model, model_ms: result.latencyMs, total_ms: Date.now() - startedAt,
+      search_used: Boolean(searchContext), search_ms: null, prompt_tokens: result.promptTokens,
+      completion_tokens: result.completionTokens, cost_rub: result.costRub,
+      request_id: result.requestId || null
+    }));
+    return res.status(200).json(aliceResponse(result.answer, false, history));
   } catch (error) {
     const safeError = error?.message === "AbortError" ? "TIME_BUDGET_EXHAUSTED" : error;
-    console.warn("Alice webhook returned a fallback response:", safeError?.message || "unknown error");
+    console.warn("Alice Heli fallback:", safeError?.message || "unknown");
     return res.status(200).json(aliceResponse(errorForUser(safeError), false, oldHistory));
   }
 }
 
-export { aliceResponse, fitAliceText, isSearchIntent, safeHistory };
+export { aliceResponse, fitAliceText, isSearchIntent, safeHistory, FREE_MODELS, askHeli };
