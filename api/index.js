@@ -114,7 +114,7 @@ async function askHeli(text, history, searchContext, timeoutMs) {
     model: response.headers.get("X-Heli-Routed-Model") || model,
     latencyMs: Date.now() - started,
     costRub: response.headers.get("X-Heli-Cost-Rub"),
-    requestId: response.headers.get("X-Request-Id") || response.headers.get("X-Heli-Request-Id"),
+    requestId: data?.id || response.headers.get("X-Request-Id") || response.headers.get("X-Heli-Request-Id"),
     promptTokens: Number(usage.prompt_tokens || 0),
     completionTokens: Number(usage.completion_tokens || 0)
   };
@@ -151,8 +151,11 @@ export default async function handler(req, res) {
 
   try {
     let searchContext = "";
+    let searchMs = 0;
     if (isSearchIntent(text) && process.env.SERPER_API_KEY) {
+      const searchStarted = Date.now();
       searchContext = await searchWeb(text, Math.min(SEARCH_TIMEOUT_MS, Math.max(0, remaining() - MODEL_TIMEOUT_MS - 250)));
+      searchMs = Date.now() - searchStarted;
     }
     const result = await askHeli(text, oldHistory, searchContext, Math.max(0, Math.min(MODEL_TIMEOUT_MS, remaining() - 250)));
     const history = [...oldHistory, { role: "user", text: text.slice(0, MAX_HISTORY_MESSAGE_CHARS) },
@@ -161,7 +164,7 @@ export default async function handler(req, res) {
     // Diagnostics contain timing/token/cost metadata only. Never log prompts, answers or secrets.
     console.info("HELI_METRICS", JSON.stringify({
       model: result.model, model_ms: result.latencyMs, total_ms: Date.now() - startedAt,
-      search_used: Boolean(searchContext), search_ms: null, prompt_tokens: result.promptTokens,
+      search_used: Boolean(searchContext), search_ms: searchMs, prompt_tokens: result.promptTokens,
       completion_tokens: result.completionTokens, cost_rub: result.costRub,
       request_id: result.requestId || null
     }));
