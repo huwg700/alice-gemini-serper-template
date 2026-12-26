@@ -7,7 +7,8 @@ const STRICT_BUDGET = { totalMs: 3600, searchMs: 550, modelMs: 2700 };
 // the voice deadline to reveal provider latency and HTTP errors.
 const DIAGNOSTIC_BUDGET = { totalMs: 9000, searchMs: 1000, modelMs: 7500 };
 function getRuntimeBudget() {
-  return process.env.HELI_DIAGNOSTIC_MODE === "true" ? DIAGNOSTIC_BUDGET : STRICT_BUDGET;
+  const diagnostic = String(process.env.HELI_DIAGNOSTIC_MODE || "").trim().toLowerCase() === "true";
+  return diagnostic ? DIAGNOSTIC_BUDGET : STRICT_BUDGET;
 }
 const HELI_BASE_URL = "https://getheli.ru/v1";
 
@@ -211,7 +212,7 @@ export default async function handler(req, res) {
       total_ms: Date.now() - startedAt,
       diagnostic_mode: process.env.HELI_DIAGNOSTIC_MODE === "true"
     }));
-    return res.status(200).json(aliceResponse(errorForUser(safeError), false, oldHistory));
+    return res.status(200).json(aliceResponse(errorForUser(error), false, oldHistory));
   }
 }
 
