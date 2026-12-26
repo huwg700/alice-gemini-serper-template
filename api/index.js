@@ -172,8 +172,29 @@ async function askGemini(text, history, searchContext, timeoutMs) {
   return answer;
 }
 
+async function askZai(text, history, searchContext, timeoutMs) {
+ const key=process.env.ZAI_API_KEY; if(!key) throw new Error("MISSING_ZAI_KEY");
+ if(timeoutMs<250) throw new Error("TIME_BUDGET_EXHAUSTED");
+ const model=String(process.env.ZAI_MODEL||"glm-4.7-flash").trim();
+ if(!/^[A-Za-z0-9._-]+$/.test(model)) throw new Error("INVALID_MODEL_NAME");
+ const messages=[{role:"system",content:SYSTEM_PROMPT},...safeHistory(history).map(x=>({role:x.role==="model"?"assistant":"user",content:x.text}))];
+ const prompt=searchContext ? text+"\n\nРезультаты поиска:\n"+searchContext : text;
+ messages.push({role:"user",content:prompt});
+ const {response,data}=await fetchJson("https://api.z.ai/api/paas/v4/chat/completions",{method:"POST",headers:{"Content-Type":"application/json","Authorization":"Bearer "+key},body:JSON.stringify({model,messages,temperature:0.5,max_tokens:240,stream:false})},timeoutMs);
+ if(!response.ok){const code=String(data?.code||"");console.warn("Z.ai HTTP",response.status,"code",code);if(response.status===401||response.status===403)throw new Error("ZAI_KEY_REJECTED");if(response.status===429&&code==="1301")throw new Error("ZAI_CONTENT_BLOCKED");if(response.status===429)throw new Error("ZAI_LIMIT");throw new Error("ZAI_REQUEST_FAILED");}
+ const answer=data?.choices?.[0]?.message?.content;if(typeof answer!=="string"||!answer.trim())throw new Error("ZAI_EMPTY_RESPONSE");return answer.trim();
+}
+
 function errorForUser(error) {
   switch (error?.message) {
+    case "MISSING_ZAI_KEY":
+      return "Сервер не настроен: добавьте ZAI_API_KEY в Vercel Preview.";
+    case "ZAI_KEY_REJECTED":
+      return "Z.ai отклонил API-ключ. Проверьте его в Vercel Preview.";
+    case "ZAI_LIMIT":
+      return "Z.ai временно ограничил запросы или исчерпан лимит.";
+    case "ZAI_CONTENT_BLOCKED":
+      return "Z.ai отклонил запрос по правилам безопасности сервиса.";
     case "MISSING_GEMINI_KEY":
       return "Сервер пока не настроен. Проверьте переменную GEMINI_API_KEY в настройках Vercel.";
     case "GEMINI_KEY_REJECTED":
@@ -225,12 +246,11 @@ export default async function handler(req, res) {
       searchContext = await searchWeb(text, Math.min(SERPER_TIMEOUT_MS, Math.max(0, remainingMs() - 2600)));
     }
 
-    const answer = await askGemini(
-      text,
-      oldHistory,
-      searchContext,
-      Math.max(0, Math.min(GEMINI_TIMEOUT_MS, remainingMs() - 600))
-    );
+    const provider = String(process.env.AI_PROVIDER || "gemini").toLowerCase();
+    const modelTimeout = Math.max(0, Math.min(GEMINI_TIMEOUT_MS, remainingMs() - 600));
+    const answer = provider === "zai"
+      ? await askZai(text, oldHistory, searchContext, modelTimeout)
+      : await askGemini(text, oldHistory, searchContext, modelTimeout);
 
     const history = [
       ...oldHistory,
