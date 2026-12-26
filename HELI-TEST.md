@@ -46,3 +46,19 @@ The 4.5-second platform deadline includes network and Yandex overhead; passing t
 - Heli free models cost 0 RUB per input/output token while the provider continues listing them as free. Serper is a separate service and may have its own charges/quotas.
 - Actual Heli charge is read from `X-Heli-Cost-Rub`; a missing header is recorded as unknown, not assumed to be zero.
 - Do not add this branch to Production or change the existing Yandex branch.
+
+
+## Temporary diagnostic mode (Preview only)
+
+For troubleshooting a slow provider, set `HELI_DIAGNOSTIC_MODE=true` on the
+`feature/heli-test` Preview environment only, then redeploy that Preview.
+This temporarily permits up to 10 seconds total, 1.2 seconds for Serper, and
+8 seconds for Heli so provider latency/errors can be observed. It is **not**
+suitable for Yandex Dialogs and must remain disabled/unset for any production
+candidate. Remove the variable after diagnostics; strict defaults remain
+3.6 seconds total, 550 ms search, and 2.7 seconds model.
+
+Runtime logs now distinguish `HELI_HTTP_ERROR`, `SERPER_ERROR`,
+`UPSTREAM_TIMEOUT`, `UPSTREAM_NETWORK_ERROR`, and `ALICE_HELI_FAILURE`.
+Logs include status/code/provider/elapsed time and request ID where available,
+but never log API keys, prompts, or generated answers.
