@@ -1,9 +1,14 @@
 const MAX_HISTORY_MESSAGES = 8;
 const MAX_HISTORY_MESSAGE_CHARS = 1200;
 const MAX_ALICE_TEXT = 1024;
-const TOTAL_RESPONSE_BUDGET_MS = 3600;
-const SEARCH_TIMEOUT_MS = 550;
-const MODEL_TIMEOUT_MS = 2700;
+// Strict mode is the only mode suitable for Yandex Dialogs production timing.
+const STRICT_BUDGET = { totalMs: 3600, searchMs: 550, modelMs: 2700 };
+// Diagnostic mode is opt-in through Preview env only; it deliberately exceeds
+// the voice deadline to reveal provider latency and HTTP errors.
+const DIAGNOSTIC_BUDGET = { totalMs: 10000, searchMs: 1200, modelMs: 8000 };
+function getRuntimeBudget() {
+  return process.env.HELI_DIAGNOSTIC_MODE === "true" ? DIAGNOSTIC_BUDGET : STRICT_BUDGET;
+}
 const HELI_BASE_URL = "https://getheli.ru/v1";
 
 const SYSTEM_PROMPT = [
@@ -47,13 +52,25 @@ function safeHistory(history) {
     .slice(-MAX_HISTORY_MESSAGES).map(x => ({ role: x.role === "model" ? "assistant" : x.role, text: x.text.slice(0, MAX_HISTORY_MESSAGE_CHARS) }));
 }
 
-async function fetchJson(url, options, timeoutMs) {
+async function fetchJson(url, options, timeoutMs, provider) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), Math.max(100, timeoutMs));
+  const effectiveTimeout = Math.max(100, timeoutMs);
+  const timer = setTimeout(() => controller.abort(), effectiveTimeout);
   try {
     const response = await fetch(url, { ...options, signal: controller.signal });
     const data = await response.json().catch(() => ({}));
     return { response, data };
+  } catch (error) {
+    if (error?.name === "AbortError" || error?.message === "This operation was aborted") {
+      const timeout = new Error("UPSTREAM_TIMEOUT");
+      timeout.provider = provider;
+      timeout.timeoutMs = effectiveTimeout;
+      throw timeout;
+    }
+    const network = new Error("UPSTREAM_NETWORK_ERROR");
+    network.provider = provider;
+    network.causeName = error?.name || "Error";
+    throw network;
   } finally { clearTimeout(timer); }
 }
 
@@ -65,14 +82,20 @@ async function searchWeb(query, timeoutMs) {
       method: "POST",
       headers: { "X-API-KEY": key, "Content-Type": "application/json" },
       body: JSON.stringify({ q: query, gl: "ru", hl: "ru", num: 3 })
-    }, timeoutMs);
-    if (!response.ok) { console.warn("Serper HTTP", response.status); return ""; }
+    }, timeoutMs, "serper");
+    if (!response.ok) {
+      console.warn("SERPER_ERROR", JSON.stringify({ status: response.status, message: String(data?.message || data?.error || "").slice(0, 180) }));
+      return "";
+    }
     const rows = (Array.isArray(data.organic) ? data.organic : []).slice(0, 3).map((x, i) =>
       `${i + 1}. ${String(x.title || "").slice(0, 150)}: ${String(x.snippet || "").slice(0, 300)} ${String(x.link || "").slice(0, 200)}`);
     const answer = data.answerBox?.answer || data.answerBox?.snippet;
     if (answer) rows.unshift("Краткий ответ поисковика: " + String(answer).slice(0, 300));
     return rows.join("\n");
-  } catch (e) { console.warn("Serper timeout/error", e?.name || "unknown"); return ""; }
+  } catch (e) {
+    console.warn("SERPER_FAILURE", JSON.stringify({ code: e?.message || "UNKNOWN", provider: e?.provider || "serper", timeout_ms: e?.timeoutMs || null, cause: e?.causeName || null }));
+    return "";
+  }
 }
 
 async function askHeli(text, history, searchContext, timeoutMs) {
@@ -95,11 +118,18 @@ async function askHeli(text, history, searchContext, timeoutMs) {
     method: "POST",
     headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
     body: JSON.stringify({ model, messages, temperature: 0.4, max_tokens: 220 })
-  }, timeoutMs);
+  }, timeoutMs, "heli");
 
   if (!response.ok) {
     const status = Number(response.status);
-    console.warn("Heli HTTP", status);
+    const providerError = data?.error || {};
+    console.warn("HELI_HTTP_ERROR", JSON.stringify({
+      status,
+      code: String(providerError.code || data?.code || "").slice(0, 100),
+      type: String(providerError.type || "").slice(0, 100),
+      message: String(providerError.message || data?.message || "").slice(0, 220),
+      request_id: data?.request_id || data?.id || response.headers.get("X-Request-Id") || null
+    }));
     if (status === 401) throw new Error("HELI_KEY_REJECTED");
     if (status === 402) throw new Error("HELI_BALANCE");
     if (status === 429) throw new Error("HELI_RATE_LIMIT");
@@ -130,7 +160,8 @@ function errorForUser(error) {
     case "HELI_EMPTY_RESPONSE": return "Модель вернула пустой ответ. Попробуйте переформулировать вопрос.";
     case "MODEL_NOT_ALLOWED": return "Модель не входит в разрешённый список эксперимента.";
     case "TIME_BUDGET_EXHAUSTED":
-    case "AbortError": return "Не успела подготовить ответ за отведённое время. Попробуйте ещё раз.";
+    case "UPSTREAM_TIMEOUT": return "Сервис не успел ответить за отведённое время. Попробуйте ещё раз.";
+    case "UPSTREAM_NETWORK_ERROR": return "Не удалось установить соединение с сервисом модели. Попробуйте ещё раз.";
     default: return "Не получилось получить ответ от модели. Попробуйте ещё раз чуть позже.";
   }
 }
@@ -143,7 +174,8 @@ export default async function handler(req, res) {
   if (req.method !== "POST") { res.setHeader("Allow", "GET, POST"); return res.status(405).json({ error: "Method not allowed" }); }
 
   const startedAt = Date.now();
-  const remaining = () => TOTAL_RESPONSE_BUDGET_MS - (Date.now() - startedAt);
+  const budget = getRuntimeBudget();
+  const remaining = () => budget.totalMs - (Date.now() - startedAt);
   const body = req.body && typeof req.body === "object" ? req.body : {};
   const text = String(body?.request?.command || body?.request?.original_utterance || "").trim();
   const oldHistory = safeHistory(body?.state?.session?.history);
@@ -154,24 +186,31 @@ export default async function handler(req, res) {
     let searchMs = 0;
     if (isSearchIntent(text) && process.env.SERPER_API_KEY) {
       const searchStarted = Date.now();
-      searchContext = await searchWeb(text, Math.min(SEARCH_TIMEOUT_MS, Math.max(0, remaining() - MODEL_TIMEOUT_MS - 250)));
+      searchContext = await searchWeb(text, Math.min(budget.searchMs, Math.max(0, remaining() - budget.modelMs - 250)));
       searchMs = Date.now() - searchStarted;
     }
-    const result = await askHeli(text, oldHistory, searchContext, Math.max(0, Math.min(MODEL_TIMEOUT_MS, remaining() - 250)));
+    const modelTimeout = Math.max(0, Math.min(budget.modelMs, remaining() - 250));
+    const result = await askHeli(text, oldHistory, searchContext, modelTimeout);
     const history = [...oldHistory, { role: "user", text: text.slice(0, MAX_HISTORY_MESSAGE_CHARS) },
       { role: "assistant", text: result.answer.slice(0, MAX_HISTORY_MESSAGE_CHARS) }].slice(-MAX_HISTORY_MESSAGES);
 
     // Diagnostics contain timing/token/cost metadata only. Never log prompts, answers or secrets.
     console.info("HELI_METRICS", JSON.stringify({
       model: result.model, model_ms: result.latencyMs, total_ms: Date.now() - startedAt,
-      search_used: Boolean(searchContext), search_ms: searchMs, prompt_tokens: result.promptTokens,
+      search_used: Boolean(searchContext), search_ms: searchMs, diagnostic_mode: process.env.HELI_DIAGNOSTIC_MODE === "true", prompt_tokens: result.promptTokens,
       completion_tokens: result.completionTokens, cost_rub: result.costRub,
       request_id: result.requestId || null
     }));
     return res.status(200).json(aliceResponse(result.answer, false, history));
   } catch (error) {
-    const safeError = error?.message === "AbortError" ? "TIME_BUDGET_EXHAUSTED" : error;
-    console.warn("Alice Heli fallback:", safeError?.message || "unknown");
+    console.warn("ALICE_HELI_FAILURE", JSON.stringify({
+      code: error?.message || "UNKNOWN",
+      provider: error?.provider || null,
+      timeout_ms: error?.timeoutMs || null,
+      cause: error?.causeName || null,
+      total_ms: Date.now() - startedAt,
+      diagnostic_mode: process.env.HELI_DIAGNOSTIC_MODE === "true"
+    }));
     return res.status(200).json(aliceResponse(errorForUser(safeError), false, oldHistory));
   }
 }
