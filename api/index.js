@@ -181,7 +181,7 @@ async function askZai(text, history, searchContext, timeoutMs) {
  const prompt=searchContext ? text+"\n\nРезультаты поиска:\n"+searchContext : text;
  messages.push({role:"user",content:prompt});
  const {response,data}=await fetchJson("https://api.z.ai/api/paas/v4/chat/completions",{method:"POST",headers:{"Content-Type":"application/json","Authorization":"Bearer "+key},body:JSON.stringify({model,messages,temperature:0.5,max_tokens:240,stream:false})},timeoutMs);
- if(!response.ok){const code=String(data?.code||"");console.warn("Z.ai HTTP",response.status,"code",code);if(response.status===401||response.status===403)throw new Error("ZAI_KEY_REJECTED");if(response.status===429&&code==="1301")throw new Error("ZAI_CONTENT_BLOCKED");if(response.status===429)throw new Error("ZAI_LIMIT");throw new Error("ZAI_REQUEST_FAILED");}
+ if(!response.ok){const code=String(data?.error?.code||data?.code||"");console.warn("Z.ai HTTP",response.status,"code",code);if(response.status===401||response.status===403)throw new Error("ZAI_KEY_REJECTED");if(code==="1301")throw new Error("ZAI_CONTENT_BLOCKED");if(code==="1113")throw new Error("ZAI_NO_CREDIT");if(response.status===429)throw new Error("ZAI_LIMIT");throw new Error("ZAI_REQUEST_FAILED");}
  const answer=data?.choices?.[0]?.message?.content;if(typeof answer!=="string"||!answer.trim())throw new Error("ZAI_EMPTY_RESPONSE");return answer.trim();
 }
 
@@ -191,6 +191,8 @@ function errorForUser(error) {
       return "Сервер не настроен: добавьте ZAI_API_KEY в Vercel Preview.";
     case "ZAI_KEY_REJECTED":
       return "Z.ai отклонил API-ключ. Проверьте его в Vercel Preview.";
+    case "ZAI_NO_CREDIT":
+      return "Для этой модели у аккаунта нет бесплатного доступа или доступного пакета. Запрос остановлен без повторной попытки.";
     case "ZAI_LIMIT":
       return "Z.ai временно ограничил запросы или исчерпан лимит.";
     case "ZAI_CONTENT_BLOCKED":
