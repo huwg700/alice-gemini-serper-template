@@ -6,8 +6,15 @@ const STRICT_BUDGET = { totalMs: 3600, searchMs: 550, modelMs: 2700 };
 // Diagnostic mode is opt-in through Preview env only; it deliberately exceeds
 // the voice deadline to reveal provider latency and HTTP errors.
 const DIAGNOSTIC_BUDGET = { totalMs: 9000, searchMs: 1000, modelMs: 7500 };
-function getRuntimeBudget() {
-  const diagnostic = String(process.env.HELI_DIAGNOSTIC_MODE || "").trim().toLowerCase() === "true";
+function isPreviewProbe(req, body) {
+  return process.env.VERCEL_ENV === "preview" &&
+    req.headers?.["x-alice-heli-diagnostic"] === "1" &&
+    !body?.session && !body?.meta;
+}
+function getRuntimeBudget(req, body) {
+  const diagnostic = isPreviewProbe(req, body) &&
+    String(process.env.HELI_DIAGNOSTIC_MODE || "").trim().toLowerCase() === "true" &&
+    req.headers?.["x-alice-heli-extended"] === "1";
   return diagnostic ? DIAGNOSTIC_BUDGET : STRICT_BUDGET;
 }
 const HELI_BASE_URL = "https://getheli.ru/v1";
@@ -44,7 +51,7 @@ function fitAliceText(value) {
 }
 
 function isSearchIntent(text) {
-  return /\b(latest|today|current|news|weather|price|exchange rate|recent|search|look up)\b|сегодня|сейчас|последн|новост|погод|курс валют|найди|поищи|актуальн|сколько стоит|свежие данные|что происходит|как обстоят дела|мнение в|настроение в|ситуация в|события в|что нового в|расскажи о ситуации|состояние экономики/i.test(text);
+  return /\b(latest|today|current|news|weather|price|exchange rate|recent|search|look up)\b|сегодня|сейчас|последн|новост|погод|курс валют|найди|поищи|актуальн|сколько стоит|свежие данные|что происходит|как обстоят дела|как дела в|мнение в|настроение в|ситуация в|события в|что нового в|расскажи о ситуации|состояние экономики/i.test(text);
 }
 
 function safeHistory(history) {
@@ -70,7 +77,7 @@ async function fetchJson(url, options, timeoutMs, provider) {
     }
     const network = new Error("UPSTREAM_NETWORK_ERROR");
     network.provider = provider;
-    network.causeName = error?.name || "Error";
+    network.causeName = ["TypeError", "Error", "AbortError", "SyntaxError"].includes(error?.name) ? error.name : "Error";
     throw network;
   } finally { clearTimeout(timer); }
 }
@@ -85,7 +92,7 @@ async function searchWeb(query, timeoutMs) {
       body: JSON.stringify({ q: query, gl: "ru", hl: "ru", num: 3 })
     }, timeoutMs, "serper");
     if (!response.ok) {
-      console.warn("SERPER_ERROR", JSON.stringify({ status: response.status, message: String(data?.message || data?.error || "").slice(0, 180) }));
+      console.warn("SERPER_ERROR", JSON.stringify({ status: response.status }));
       return "";
     }
     const rows = (Array.isArray(data.organic) ? data.organic : []).slice(0, 3).map((x, i) =>
@@ -94,9 +101,73 @@ async function searchWeb(query, timeoutMs) {
     if (answer) rows.unshift("Краткий ответ поисковика: " + String(answer).slice(0, 300));
     return rows.join("\n");
   } catch (e) {
-    console.warn("SERPER_FAILURE", JSON.stringify({ code: e?.message || "UNKNOWN", provider: e?.provider || "serper", timeout_ms: e?.timeoutMs || null, cause: e?.causeName || null }));
+    console.warn("SERPER_FAILURE", JSON.stringify({ code: safeErrorCode(e), provider: e?.provider || "serper", timeout_ms: e?.timeoutMs || null, cause: e?.causeName || null }));
     return "";
   }
+}
+
+// Parse only visible content fields. Never fall back to hidden reasoning or refusals.
+function extractContent(value, depth = 0, textNode = false) {
+  if (depth > 12 || value == null) return "";
+  if (typeof value === "string") return value;
+  if (Array.isArray(value)) return value.map(part => extractContent(part, depth + 1, textNode)).filter(x => x.trim()).join(" ");
+  if (typeof value !== "object") return "";
+  if (typeof value.type === "string" && !["text", "output_text", "content", "message"].includes(value.type)) return "";
+  for (const field of ["text", "output_text", "content", "parts", ...(textNode || value.type == null || value.type === "text" || value.type === "output_text" ? ["value"] : [])]) {
+    if (!Object.hasOwn(value, field)) continue;
+    const text = extractContent(value[field], depth + 1, field === "text" || field === "output_text");
+    if (text.trim()) return text;
+  }
+  return "";
+}
+const STRUCTURAL_KEYS = new Set(["id", "object", "model", "created", "choices", "usage", "index", "message", "finish_reason", "role", "content", "text", "value", "type", "parts", "output_text", "refusal", "reasoning", "reasoning_content", "reasoning_details", "tool_calls", "function_call", "annotations", "prompt_tokens", "completion_tokens", "total_tokens", "completion_tokens_details", "prompt_tokens_details", "reasoning_tokens", "cached_tokens", "code", "param", "error"]);
+const FINISH_REASONS = new Set(["stop", "length", "tool_calls", "function_call", "content_filter", "error", "cancelled"]);
+const ERROR_CODES = new Set(["MISSING_HELI_KEY", "HELI_KEY_REJECTED", "HELI_BALANCE", "HELI_RATE_LIMIT", "HELI_MODEL_OR_REQUEST", "HELI_REQUEST_FAILED", "HELI_EMPTY_RESPONSE", "MODEL_NOT_ALLOWED", "TIME_BUDGET_EXHAUSTED", "UPSTREAM_TIMEOUT", "UPSTREAM_NETWORK_ERROR"]);
+function safeErrorCode(error) { return ERROR_CODES.has(error?.message) ? error.message : "UNKNOWN"; }
+function fieldType(value) { return value === null ? "null" : Array.isArray(value) ? "array" : typeof value; }
+function knownKeys(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return { keys: [], unknown_key_count: 0 };
+  const keys = Object.keys(value);
+  return { keys: keys.filter(key => STRUCTURAL_KEYS.has(key)), unknown_key_count: keys.filter(key => !STRUCTURAL_KEYS.has(key)).length };
+}
+function safeToken(value) { return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null; }
+function safeCost(value) { return typeof value === "string" && /^\d+(?:\.\d+)?$/.test(value) ? value : null; }
+function responseDiagnostics(data, message, choice, answer, requestOptions, latencyMs) {
+  const usage = data?.usage || {};
+  const reasoning = typeof message.reasoning === "string" ? message.reasoning : message.reasoning_content;
+  const content = message.content;
+  const messageShape = knownKeys(message);
+  const contentShape = knownKeys(content);
+  return {
+    model: requestOptions.model,
+    http_status: 200,
+    requested_max_tokens: requestOptions.max_tokens,
+    requested_reasoning_effort: requestOptions.reasoning?.effort ?? null,
+    choice_count: Array.isArray(data?.choices) ? data.choices.length : 0,
+    finish_reason: FINISH_REASONS.has(choice?.finish_reason) ? choice.finish_reason : null,
+    response_keys: knownKeys(data).keys,
+    response_unknown_key_count: knownKeys(data).unknown_key_count,
+    message_keys: messageShape.keys,
+    message_unknown_key_count: messageShape.unknown_key_count,
+    message_field_types: Object.fromEntries(messageShape.keys.map(key => [key, fieldType(message[key])])),
+    content_type: fieldType(content),
+    content_keys: contentShape.keys,
+    content_unknown_key_count: contentShape.unknown_key_count,
+    content_part_types: Array.isArray(content) ? content.slice(0, 12).map(fieldType) : [],
+    content_chars: content == null ? null : answer.length,
+    reasoning_chars: typeof reasoning === "string" ? reasoning.length : null,
+    reasoning_type: fieldType(message.reasoning ?? message.reasoning_content),
+    tool_calls: Array.isArray(message.tool_calls) ? message.tool_calls.length : 0,
+    usage_keys: knownKeys(usage).keys,
+    usage_unknown_key_count: knownKeys(usage).unknown_key_count,
+    usage: {
+      prompt_tokens: safeToken(usage.prompt_tokens),
+      completion_tokens: safeToken(usage.completion_tokens),
+      total_tokens: safeToken(usage.total_tokens),
+      reasoning_tokens: safeToken(usage.completion_tokens_details?.reasoning_tokens)
+    },
+    model_ms: latencyMs
+  };
 }
 
 async function askHeli(text, history, searchContext, timeoutMs) {
@@ -115,70 +186,51 @@ async function askHeli(text, history, searchContext, timeoutMs) {
     { role: "user", content: prompt }
   ];
   const started = Date.now();
-  // Nemotron 3.5 Lightning spends its default output budget on hidden reasoning.
-  // Disable thinking for this short voice-answer path so content is returned promptly.
+  // Heli's documentation describes reasoning.effort, but "none" must be
+  // verified against this model's actual response; do not assume it disables thinking.
   const modelOptions = model === FREE_MODELS.nemotron
-    ? { chat_template_kwargs: { enable_thinking: false } }
-    : {};
+    ? { max_tokens: 512, reasoning: { effort: "none" } }
+    : { max_tokens: 320 };
+  const requestOptions = { model, messages, temperature: 0.4, ...modelOptions };
   const { response, data } = await fetchJson(HELI_BASE_URL + "/chat/completions", {
     method: "POST",
     headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
-    body: JSON.stringify({ model, messages, temperature: 0.4, max_tokens: 320, ...modelOptions })
+    body: JSON.stringify(requestOptions)
   }, timeoutMs, "heli");
 
   if (!response.ok) {
     const status = Number(response.status);
-    const providerError = data?.error || {};
+    // Provider error messages and arbitrary identifiers can echo secrets or prompt data.
     console.warn("HELI_HTTP_ERROR", JSON.stringify({
-      status,
-      code: String(providerError.code || data?.code || "").slice(0, 100),
-      type: String(providerError.type || "").slice(0, 100),
-      message: String(providerError.message || data?.message || "").slice(0, 220),
-      request_id: data?.request_id || data?.id || response.headers.get("X-Request-Id") || null
+      status, model, requested_max_tokens: requestOptions.max_tokens,
+      requested_reasoning_effort: requestOptions.reasoning?.effort ?? null,
+      error_type: fieldType(data?.error), error_keys: knownKeys(data?.error).keys,
+      model_ms: Date.now() - started
     }));
-    if (status === 401) throw new Error("HELI_KEY_REJECTED");
-    if (status === 402) throw new Error("HELI_BALANCE");
-    if (status === 429) throw new Error("HELI_RATE_LIMIT");
-    if (status === 404 || status === 400) throw new Error("HELI_MODEL_OR_REQUEST");
-    throw new Error("HELI_REQUEST_FAILED");
+    const code = ({401: "HELI_KEY_REJECTED", 402: "HELI_BALANCE", 429: "HELI_RATE_LIMIT", 404: "HELI_MODEL_OR_REQUEST", 400: "HELI_MODEL_OR_REQUEST"})[status] || "HELI_REQUEST_FAILED";
+    const error = new Error(code);
+    error.provider = "heli";
+    error.diagnostics = { http_status: status, model, requested_max_tokens: requestOptions.max_tokens, requested_reasoning_effort: requestOptions.reasoning?.effort ?? null, model_ms: Date.now() - started };
+    throw error;
   }
   const choice = Array.isArray(data?.choices) ? data.choices[0] : null;
-  const message = choice?.message || {};
-  const answer = typeof message.content === "string"
-    ? message.content
-    : Array.isArray(message.content)
-      ? message.content.map(part => typeof part === "string" ? part : (part?.text || "")).join(" ")
-      : "";
-  if (!answer.trim()) {
-    const usage = data?.usage || {};
-    // Log response shape only. Never log prompts, generated text, or credentials.
-    console.warn("HELI_EMPTY_RESPONSE_DETAILS", JSON.stringify({
-      request_id: data?.id || response.headers.get("X-Request-Id") || response.headers.get("X-Heli-Request-Id") || null,
-      choice_count: Array.isArray(data?.choices) ? data.choices.length : 0,
-      finish_reason: choice?.finish_reason || null,
-      message_keys: Object.keys(message).slice(0, 12),
-      content_type: Array.isArray(message.content) ? "array" : typeof message.content,
-      content_chars: typeof message.content === "string" ? message.content.length : null,
-      reasoning_chars: typeof message.reasoning === "string" ? message.reasoning.length : (typeof message.reasoning_content === "string" ? message.reasoning_content.length : null),
-      tool_calls: Array.isArray(message.tool_calls) ? message.tool_calls.length : 0,
-      prompt_tokens: Number(usage.prompt_tokens || 0),
-      completion_tokens: Number(usage.completion_tokens || 0),
-      model: data?.model || model
-    }));
+  const message = choice?.message && typeof choice.message === "object" ? choice.message : {};
+  const answer = extractContent(message.content).trim();
+  const latencyMs = Date.now() - started;
+  const diagnostics = responseDiagnostics(data, message, choice, answer, requestOptions, latencyMs);
+  console.info("HELI_RESPONSE_DETAILS", JSON.stringify(diagnostics));
+  if (!answer) {
     const empty = new Error("HELI_EMPTY_RESPONSE");
     empty.provider = "heli";
-    empty.requestId = data?.id || response.headers.get("X-Request-Id") || null;
+    empty.diagnostics = diagnostics;
     throw empty;
   }
-  const usage = data?.usage || {};
   return {
-    answer: answer.trim(),
-    model: response.headers.get("X-Heli-Routed-Model") || model,
-    latencyMs: Date.now() - started,
-    costRub: response.headers.get("X-Heli-Cost-Rub"),
-    requestId: data?.id || response.headers.get("X-Request-Id") || response.headers.get("X-Heli-Request-Id"),
-    promptTokens: Number(usage.prompt_tokens || 0),
-    completionTokens: Number(usage.completion_tokens || 0)
+    answer, model, latencyMs,
+    costRub: safeCost(response.headers.get("X-Heli-Cost-Rub")),
+    promptTokens: diagnostics.usage.prompt_tokens,
+    completionTokens: diagnostics.usage.completion_tokens,
+    diagnostics
   };
 }
 
@@ -198,7 +250,39 @@ function errorForUser(error) {
   }
 }
 
+// A manual, fixed-prompt probe for Preview only. Loading this page does not call Heli.
+const PREVIEW_TEST_HTML = `<!doctype html><html lang="ru"><meta charset="utf-8"><title>Nemotron Preview</title>
+<h1>Nemotron Preview</h1><p>Один бесплатный запрос: сколько минут в одном часе?</p>
+<button id="strict">Запуск: 3,6 с</button> <button id="extended">Расширенная диагностика</button>
+<pre id="result">Готов к тесту.</pre>
+<script>
+async function run(extended) {
+  const result = document.getElementById("result");
+  const buttons = document.querySelectorAll("button");
+  buttons.forEach(b => b.disabled = true);
+  result.textContent = "Проверка...";
+  const start = performance.now();
+  try {
+    const response = await fetch(location.pathname, {
+      method: "POST",
+      headers: {"Content-Type": "application/json", "X-Alice-Heli-Diagnostic": "1", ...(extended ? {"X-Alice-Heli-Extended": "1"} : {})},
+      body: JSON.stringify({request: {command: "Сколько минут в одном часе? "}})
+    });
+    const data = await response.json();
+    result.textContent = JSON.stringify({status: response.status, elapsed_ms: Math.round(performance.now()-start), answer: data.response?.text, diagnostics: data.diagnostics ?? null}, null, 2);
+  } catch { result.textContent = "Не удалось выполнить проверку."; }
+  finally { buttons.forEach(b => b.disabled = false); }
+}
+document.getElementById("strict").onclick = () => run(false);
+document.getElementById("extended").onclick = () => run(true);
+</script></html>`;
+
 export default async function handler(req, res) {
+  if (req.method === "GET" && process.env.VERCEL_ENV === "preview" && req.query?.heliTest === "1") {
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("Content-Type", "text/html; charset=utf-8");
+    return res.status(200).send(PREVIEW_TEST_HTML);
+  }
   if (req.method === "GET") return res.status(200).json({
     ok: true, service: "alice-heli-experiment", model: process.env.HELI_MODEL || FREE_MODELS.nemotron,
     searchConfigured: Boolean(process.env.SERPER_API_KEY), keyConfigured: Boolean(process.env.HELI_API_KEY)
@@ -206,9 +290,13 @@ export default async function handler(req, res) {
   if (req.method !== "POST") { res.setHeader("Allow", "GET, POST"); return res.status(405).json({ error: "Method not allowed" }); }
 
   const startedAt = Date.now();
-  const budget = getRuntimeBudget();
-  const remaining = () => budget.totalMs - (Date.now() - startedAt);
   const body = req.body && typeof req.body === "object" ? req.body : {};
+  const budget = getRuntimeBudget(req, body);
+  const probe = isPreviewProbe(req, body);
+  if (probe && (process.env.HELI_MODEL || FREE_MODELS.nemotron).trim() !== FREE_MODELS.nemotron) {
+    return res.status(409).json({error: "NEMOTRON_NOT_SELECTED"});
+  }
+  const remaining = () => budget.totalMs - (Date.now() - startedAt);
   const text = String(body?.request?.command || body?.request?.original_utterance || "").trim();
   const oldHistory = safeHistory(body?.state?.session?.history);
   if (!text) return res.status(200).json(aliceResponse("Привет! Что хочешь узнать?", false, oldHistory));
@@ -229,22 +317,21 @@ export default async function handler(req, res) {
     // Diagnostics contain timing/token/cost metadata only. Never log prompts, answers or secrets.
     console.info("HELI_METRICS", JSON.stringify({
       model: result.model, model_ms: result.latencyMs, total_ms: Date.now() - startedAt,
-      search_used: Boolean(searchContext), search_ms: searchMs, diagnostic_mode: process.env.HELI_DIAGNOSTIC_MODE === "true", prompt_tokens: result.promptTokens,
-      completion_tokens: result.completionTokens, cost_rub: result.costRub,
-      request_id: result.requestId || null
+      search_used: Boolean(searchContext), search_ms: searchMs, diagnostic_mode: budget === DIAGNOSTIC_BUDGET, prompt_tokens: result.promptTokens,
+      completion_tokens: result.completionTokens, cost_rub: result.costRub
     }));
-    return res.status(200).json(aliceResponse(result.answer, false, history));
+    return res.status(200).json({ ...aliceResponse(result.answer, false, history), ...(probe ? { diagnostics: { ...result.diagnostics, total_ms: Date.now() - startedAt, extended: budget === DIAGNOSTIC_BUDGET, cost_rub: result.costRub } } : {}) });
   } catch (error) {
     console.warn("ALICE_HELI_FAILURE", JSON.stringify({
-      code: error?.message || "UNKNOWN",
+      code: safeErrorCode(error),
       provider: error?.provider || null,
       timeout_ms: error?.timeoutMs || null,
       cause: error?.causeName || null,
       total_ms: Date.now() - startedAt,
-      diagnostic_mode: process.env.HELI_DIAGNOSTIC_MODE === "true"
+      diagnostic_mode: budget === DIAGNOSTIC_BUDGET
     }));
-    return res.status(200).json(aliceResponse(errorForUser(error), false, oldHistory));
+    return res.status(200).json({ ...aliceResponse(errorForUser(error), false, oldHistory), ...(probe ? { diagnostics: { ...error?.diagnostics, error: safeErrorCode(error), total_ms: Date.now() - startedAt, extended: budget === DIAGNOSTIC_BUDGET } } : {}) });
   }
 }
 
-export { aliceResponse, fitAliceText, isSearchIntent, safeHistory, FREE_MODELS, askHeli };
+export { aliceResponse, fitAliceText, isSearchIntent, safeHistory, FREE_MODELS, askHeli, extractContent, getRuntimeBudget };
