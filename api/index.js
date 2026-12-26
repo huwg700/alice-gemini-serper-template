@@ -5,7 +5,7 @@ const MAX_ALICE_TEXT = 1024;
 const STRICT_BUDGET = { totalMs: 3600, searchMs: 550, modelMs: 2700 };
 // Diagnostic mode is opt-in through Preview env only; it deliberately exceeds
 // the voice deadline to reveal provider latency and HTTP errors.
-const DIAGNOSTIC_BUDGET = { totalMs: 10000, searchMs: 1200, modelMs: 8000 };
+const DIAGNOSTIC_BUDGET = { totalMs: 9000, searchMs: 1000, modelMs: 7500 };
 function getRuntimeBudget() {
   return process.env.HELI_DIAGNOSTIC_MODE === "true" ? DIAGNOSTIC_BUDGET : STRICT_BUDGET;
 }
