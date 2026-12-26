@@ -115,10 +115,15 @@ async function askHeli(text, history, searchContext, timeoutMs) {
     { role: "user", content: prompt }
   ];
   const started = Date.now();
+  // Nemotron 3.5 Lightning spends its default output budget on hidden reasoning.
+  // Disable thinking for this short voice-answer path so content is returned promptly.
+  const modelOptions = model === FREE_MODELS.nemotron
+    ? { chat_template_kwargs: { enable_thinking: false } }
+    : {};
   const { response, data } = await fetchJson(HELI_BASE_URL + "/chat/completions", {
     method: "POST",
     headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
-    body: JSON.stringify({ model, messages, temperature: 0.4, max_tokens: 220 })
+    body: JSON.stringify({ model, messages, temperature: 0.4, max_tokens: 320, ...modelOptions })
   }, timeoutMs, "heli");
 
   if (!response.ok) {
@@ -137,8 +142,34 @@ async function askHeli(text, history, searchContext, timeoutMs) {
     if (status === 404 || status === 400) throw new Error("HELI_MODEL_OR_REQUEST");
     throw new Error("HELI_REQUEST_FAILED");
   }
-  const answer = data?.choices?.[0]?.message?.content;
-  if (typeof answer !== "string" || !answer.trim()) throw new Error("HELI_EMPTY_RESPONSE");
+  const choice = Array.isArray(data?.choices) ? data.choices[0] : null;
+  const message = choice?.message || {};
+  const answer = typeof message.content === "string"
+    ? message.content
+    : Array.isArray(message.content)
+      ? message.content.map(part => typeof part === "string" ? part : (part?.text || "")).join(" ")
+      : "";
+  if (!answer.trim()) {
+    const usage = data?.usage || {};
+    // Log response shape only. Never log prompts, generated text, or credentials.
+    console.warn("HELI_EMPTY_RESPONSE_DETAILS", JSON.stringify({
+      request_id: data?.id || response.headers.get("X-Request-Id") || response.headers.get("X-Heli-Request-Id") || null,
+      choice_count: Array.isArray(data?.choices) ? data.choices.length : 0,
+      finish_reason: choice?.finish_reason || null,
+      message_keys: Object.keys(message).slice(0, 12),
+      content_type: Array.isArray(message.content) ? "array" : typeof message.content,
+      content_chars: typeof message.content === "string" ? message.content.length : null,
+      reasoning_chars: typeof message.reasoning === "string" ? message.reasoning.length : (typeof message.reasoning_content === "string" ? message.reasoning_content.length : null),
+      tool_calls: Array.isArray(message.tool_calls) ? message.tool_calls.length : 0,
+      prompt_tokens: Number(usage.prompt_tokens || 0),
+      completion_tokens: Number(usage.completion_tokens || 0),
+      model: data?.model || model
+    }));
+    const empty = new Error("HELI_EMPTY_RESPONSE");
+    empty.provider = "heli";
+    empty.requestId = data?.id || response.headers.get("X-Request-Id") || null;
+    throw empty;
+  }
   const usage = data?.usage || {};
   return {
     answer: answer.trim(),
