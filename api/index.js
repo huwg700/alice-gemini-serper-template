@@ -2,7 +2,7 @@ const MAX_HISTORY_MESSAGES = 8;
 const MAX_HISTORY_MESSAGE_CHARS = 1200;
 const MAX_ALICE_TEXT = 1024;
 // Strict mode is the only mode suitable for Yandex Dialogs production timing.
-const STRICT_BUDGET = { totalMs: 3600, searchMs: 550, modelMs: 2700 };
+const STRICT_BUDGET = { totalMs: 3600, searchMs: 850, modelMs: 3300 };
 // Diagnostic mode is opt-in through Preview env only; it deliberately exceeds
 // the voice deadline to reveal provider latency and HTTP errors.
 const DIAGNOSTIC_BUDGET = { totalMs: 9000, searchMs: 1000, modelMs: 7500 };
@@ -23,7 +23,7 @@ const SYSTEM_PROMPT = [
   "Ты — голосовой помощник Яндекс Алисы.",
   "Отвечай только по-русски, естественно и кратко: обычно 1–3 предложения, пригодные для прослушивания.",
   "Сначала дай прямой ответ, затем самое важное пояснение. Не используй Markdown, таблицы, списки, длинные вступления и фразы о том, что ты искусственный интеллект.",
-  "Не отказывай без конкретной причины. Обсуждай общественные, политические, исторические и спорные темы нейтрально и по существу. Не выдумывай факты и не утверждай то, чего не знаешь.",
+  "Не отказывай без конкретной причины. Обсуждай общественные, политические, исторические и спорные темы нейтрально и по существу. Не выдумывай факты и не утверждай то, чего не знаешь. Если вопрос требует текущих данных, а проверенных результатов поиска нет, прямо скажи, что сейчас не можешь подтвердить актуальную информацию.",
   "Если приложены результаты поиска, используй их для актуальных фактов и различай подтверждённые сведения и оценки.",
   "Если вопрос неоднозначен, выбери наиболее вероятное понимание и кратко обозначь допущение, вместо ненужного отказа."
 ].join(" ");
@@ -189,8 +189,8 @@ async function askHeli(text, history, searchContext, timeoutMs) {
   // Heli's documentation describes reasoning.effort, but "none" must be
   // verified against this model's actual response; do not assume it disables thinking.
   const modelOptions = model === FREE_MODELS.nemotron
-    ? { max_tokens: 512, reasoning: { effort: "none" } }
-    : { max_tokens: 320 };
+    ? { max_tokens: 256, reasoning: { effort: "none" } }
+    : { max_tokens: 256 };
   const requestOptions = { model, messages, temperature: 0.4, ...modelOptions };
   const { response, data } = await fetchJson(HELI_BASE_URL + "/chat/completions", {
     method: "POST",
@@ -284,7 +284,7 @@ export default async function handler(req, res) {
     return res.status(200).send(PREVIEW_TEST_HTML);
   }
   if (req.method === "GET") return res.status(200).json({
-    ok: true, service: "alice-heli-experiment", model: process.env.HELI_MODEL || FREE_MODELS.nemotron,
+    ok: true, service: "alice-heli-experiment", model: process.env.HELI_MODEL || FREE_MODELS.nemotron, vercel_region: process.env.VERCEL_REGION || null,
     searchConfigured: Boolean(process.env.SERPER_API_KEY), keyConfigured: Boolean(process.env.HELI_API_KEY)
   });
   if (req.method !== "POST") { res.setHeader("Allow", "GET, POST"); return res.status(405).json({ error: "Method not allowed" }); }
@@ -304,10 +304,16 @@ export default async function handler(req, res) {
   try {
     let searchContext = "";
     let searchMs = 0;
-    if (isSearchIntent(text) && process.env.SERPER_API_KEY) {
+    const needsFreshData = isSearchIntent(text);
+    if (needsFreshData && process.env.SERPER_API_KEY) {
       const searchStarted = Date.now();
-      searchContext = await searchWeb(text, Math.min(budget.searchMs, Math.max(0, remaining() - budget.modelMs - 250)));
+      searchContext = await searchWeb(text, Math.min(budget.searchMs, Math.max(0, remaining() - 2500 - 250)));
       searchMs = Date.now() - searchStarted;
+    }
+    // Never let the model invent current facts when live search failed or returned nothing.
+    if (needsFreshData && !searchContext) {
+      const message = "Не удалось проверить актуальные данные: поиск сейчас недоступен. Попробуйте повторить запрос позже.";
+      return res.status(200).json({ ...aliceResponse(message, false, oldHistory), ...(probe ? { diagnostics: { error: "SEARCH_UNAVAILABLE", search_ms: searchMs, total_ms: Date.now() - startedAt, vercel_region: process.env.VERCEL_REGION || null } } : {}) });
     }
     const modelTimeout = Math.max(0, Math.min(budget.modelMs, remaining() - 250));
     const result = await askHeli(text, oldHistory, searchContext, modelTimeout);
@@ -316,11 +322,11 @@ export default async function handler(req, res) {
 
     // Diagnostics contain timing/token/cost metadata only. Never log prompts, answers or secrets.
     console.info("HELI_METRICS", JSON.stringify({
-      model: result.model, model_ms: result.latencyMs, total_ms: Date.now() - startedAt,
+      model: result.model, model_ms: result.latencyMs, total_ms: Date.now() - startedAt, vercel_region: process.env.VERCEL_REGION || null,
       search_used: Boolean(searchContext), search_ms: searchMs, diagnostic_mode: budget === DIAGNOSTIC_BUDGET, prompt_tokens: result.promptTokens,
       completion_tokens: result.completionTokens, cost_rub: result.costRub
     }));
-    return res.status(200).json({ ...aliceResponse(result.answer, false, history), ...(probe ? { diagnostics: { ...result.diagnostics, total_ms: Date.now() - startedAt, extended: budget === DIAGNOSTIC_BUDGET, cost_rub: result.costRub } } : {}) });
+    return res.status(200).json({ ...aliceResponse(result.answer, false, history), ...(probe ? { diagnostics: { ...result.diagnostics, total_ms: Date.now() - startedAt, extended: budget === DIAGNOSTIC_BUDGET, cost_rub: result.costRub, vercel_region: process.env.VERCEL_REGION || null } } : {}) });
   } catch (error) {
     console.warn("ALICE_HELI_FAILURE", JSON.stringify({
       code: safeErrorCode(error),

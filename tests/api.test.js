@@ -75,7 +75,7 @@ test("Nemotron sends 512 and reasoning none, returns nested text and logs only s
     }}], usage: {prompt_tokens: 241, completion_tokens: 20, total_tokens: 261, completion_tokens_details: {reasoning_tokens: 0}}
   });
   const result = await askHeli("private-user-prompt", [], "", 2700);
-  assert.equal(captured.request.max_tokens, 512);
+  assert.equal(captured.request.max_tokens, 256);
   assert.deepEqual(captured.request.reasoning, {effort: "none"});
   assert.equal("chat_template_kwargs" in captured.request, false);
   assert.equal(result.answer, "В часе 60 минут.");
@@ -115,7 +115,7 @@ test("unrelated free model options stay unchanged", async t => {
   const captured = await mockHeli(t, {choices:[{finish_reason:"stop",message:{content:"Ответ"}}]});
   process.env.HELI_MODEL = FREE_MODELS.gemma;
   await askHeli("Вопрос", [], "", 2700);
-  assert.equal(captured.request.max_tokens, 320);
+  assert.equal(captured.request.max_tokens, 256);
   assert.equal("reasoning" in captured.request, false);
 });
 
@@ -130,6 +130,8 @@ test("extended budget is only explicitly requested in Preview and never with Ali
   process.env.HELI_DIAGNOSTIC_MODE = "true";
   const headers = {"x-alice-heli-diagnostic":"1","x-alice-heli-extended":"1"};
   assert.equal(getRuntimeBudget({}, {}).totalMs, 3600);
+  assert.equal(getRuntimeBudget({}, {}).searchMs, 850);
+  assert.equal(getRuntimeBudget({}, {}).modelMs, 3300);
   assert.equal(getRuntimeBudget({headers}, {session:{}}).modelMs, 2700);
   assert.equal(getRuntimeBudget({headers}, {meta:{}}).modelMs, 2700);
   assert.equal(getRuntimeBudget({headers}, {}).totalMs, 9000);
