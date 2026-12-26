@@ -51,7 +51,7 @@ function fitAliceText(value) {
 }
 
 function isSearchIntent(text) {
-  return /\b(latest|today|current|news|weather|price|exchange rate|recent|search|look up)\b|сегодня|сейчас|последн|новост|погод|курс валют|найди|поищи|актуальн|сколько стоит|свежие данные|что происходит|как обстоят дела|как дела в|мнение в|настроение в|ситуация в|события в|что нового в|расскажи о ситуации|состояние экономики/i.test(text);
+  return /\b(latest|today|current|news|weather|price|exchange rate|recent|search|look up)\b|сегодня|сейчас|последн|новост|погод|курс валют|найди|поищи|актуальн|сколько стоит|свежие данные|что происходит|как обстоят дела|как дела в|мнение в|настроение в|ситуация в|события в|что нового в|расскажи о ситуации|состояние экономики|относятся к|отношение к|общественное мнение|уровень поддержки/i.test(text);
 }
 
 function safeHistory(history) {
@@ -326,7 +326,7 @@ export default async function handler(req, res) {
       search_used: Boolean(searchContext), search_ms: searchMs, diagnostic_mode: budget === DIAGNOSTIC_BUDGET, prompt_tokens: result.promptTokens,
       completion_tokens: result.completionTokens, cost_rub: result.costRub
     }));
-    return res.status(200).json({ ...aliceResponse(result.answer, false, history), ...(probe ? { diagnostics: { ...result.diagnostics, total_ms: Date.now() - startedAt, extended: budget === DIAGNOSTIC_BUDGET, cost_rub: result.costRub, vercel_region: process.env.VERCEL_REGION || null } } : {}) });
+    return res.status(200).json({ ...aliceResponse(result.answer, false, history), ...(probe ? { diagnostics: { ...result.diagnostics, total_ms: Date.now() - startedAt, extended: budget === DIAGNOSTIC_BUDGET, cost_rub: result.costRub, search_used: Boolean(searchContext), search_ms: searchMs, vercel_region: process.env.VERCEL_REGION || null } } : {}) });
   } catch (error) {
     console.warn("ALICE_HELI_FAILURE", JSON.stringify({
       code: safeErrorCode(error),

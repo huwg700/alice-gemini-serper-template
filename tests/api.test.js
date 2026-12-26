@@ -12,6 +12,7 @@ test("Alice response envelope and 1024-character limit", () => {
 test("search intent catches abstract current-affairs questions", () => {
   for (const q of ["Как дела в Конго?", "Как настроение в Америке по поводу Трампа?", "Что происходит сейчас в мире?", "Новости сегодня"]) assert.equal(isSearchIntent(q), true, q);
   assert.equal(isSearchIntent("Расскажи сказку"), false);
+  assert.equal(isSearchIntent("Как американцы относятся к Трампу?"), true);
 });
 test("history accepts assistant/model roles and limits history", () => {
   const items = Array.from({length:12}, (_,i)=>({role:i%2 ? "assistant":"user",text:String(i)}));
